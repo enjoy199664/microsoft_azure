@@ -1,0 +1,128 @@
+01_SQL_corrected
+
+===========모델 결함 종류==============================
+select
+failure
+from `portfolio-505404.mincrosoft_azure.PdM_failures`
+group by failure 
+# comp1~4 (기능 고장 1~4)
+
+===========데이터 시작일과 마지막일=======================
+select
+min(datetime) as min,
+max(datetime) as max
+from `portfolio-505404.mincrosoft_azure.PdM_telemetry`
+# 2015-01-01 06:00:00 UTC -> 시작일 
+# 2016-01-01 06:00:00 UTC-> 마지막일 (1년 데이터)
+
+===========모델 별 comp1 파츠 최초 고장 날짜=================
+select
+machineID,
+min(datetime) as first_failure_date
+from `portfolio-505404.mincrosoft_azure.PdM_failures`
+where failure = 'comp1'
+group by machineID
+# 최초 고장 발생 날짜 
+
+
+
+
+==========최초 comp1 결합까지 걸린 날짜, 생존분석용 테이블 (이후 comp2,3,4 발생을 모델링하는 생존분석 개별 테이블 생성으로 재사용)=========================
+drop table if exists `portfolio-505404.mincrosoft_azure.comp1`;
+
+create table `portfolio-505404.mincrosoft_azure.comp1` as
+with period as (
+select
+min(datetime) as start_time,
+timestamp_add(min(datetime), interval 360 day) as end_time
+from `portfolio-505404.mincrosoft_azure.PdM_telemetry`
+),
+
+
+first_time_comp1_defect as (
+select
+f.machineID,
+min(f.datetime) as first_failure_date
+from `portfolio-505404.mincrosoft_azure.PdM_failures` f
+cross join period p
+where f.failure = 'comp1' and f.datetime < p.end_time
+group by f.machineID),
+
+
+errors as (select
+e.machineID,
+count(distinct e.errorID) cnt_distinct_errors
+from `portfolio-505404.mincrosoft_azure.PdM_errors` e
+left join first_time_comp1_defect ftcd on e.machineID = ftcd.machineID
+cross join period p
+where e.datetime < coalesce(ftcd.first_failure_date, p.end_time)
+group by e.machineID),
+
+machine_type_age as (
+select
+*
+from `portfolio-505404.mincrosoft_azure.PdM_machines`),
+
+
+aggregate_data as (
+select
+t.machineID, avg(t.volt) as mean_volt, avg(t.rotate) as mean_rotate, avg(t.pressure) as mean_pressure, avg(t.vibration) as mean_vibration
+from `portfolio-505404.mincrosoft_azure.PdM_telemetry` t
+left join first_time_comp1_defect ftcd on t.machineID = ftcd.machineID
+cross join period p
+where t.datetime < coalesce(ftcd.first_failure_date, p.end_time)
+group by t.machineID)
+
+
+select
+date_diff(date(coalesce(f.first_failure_date, p.end_time)), date(p.start_time), day) as day,
+if(f.first_failure_date is not null, 1, 0) as is_defected,
+mta.machineID,
+mta.model, mta.age,
+ad.mean_volt, ad.mean_pressure, ad.mean_rotate, ad.mean_vibration,
+er.cnt_distinct_errors
+from machine_type_age mta
+cross join period p
+left join first_time_comp1_defect f on mta.machineID = f.machineID
+left join aggregate_data ad on mta.machineID = ad.machineID
+left join errors er on mta.machineID = er.machineID
+
+
+==========경쟁위험 분석 테이블==================
+drop table if exists `portfolio-505404.mincrosoft_azure.comp_risk`;
+
+create table `portfolio-505404.mincrosoft_azure.comp_risk` as
+with period as (
+select
+min(datetime) as start_time,
+timestamp_add(min(datetime), interval 360 day) as end_time
+from `portfolio-505404.mincrosoft_azure.PdM_telemetry`
+),
+# 관측 시작일(센서 시작일)과 관측 종료일(시작 + 360일)
+
+first_defect as (
+select
+f.machineID,
+min(f.datetime) as first_defect_datetime,
+array_agg(f.failure order by f.datetime, f.failure limit 1)[offset(0)] as first_failure
+from `portfolio-505404.mincrosoft_azure.PdM_failures` f
+cross join period p
+where f.datetime < p.end_time
+group by f.machineID
+)
+# 관측 기간 안에서 기계별 첫 결함 시각과, 그때 고장난 부품
+
+select
+m.machineID,
+date_diff(date(coalesce(fd.first_defect_datetime, p.end_time)), date(p.start_time), day) as days_till_first_defect,
+case fd.first_failure
+  when 'comp1' then 1
+  when 'comp2' then 2
+  when 'comp3' then 3
+  when 'comp4' then 4
+  else 0 end as status,
+m.model
+from `portfolio-505404.mincrosoft_azure.PdM_machines` m
+cross join period p
+left join first_defect fd on m.machineID = fd.machineID
+# 기계 100대 전체에서 시작. 360일 안에 결함이 없으면 days = 360, status = 0 (중도절단)
